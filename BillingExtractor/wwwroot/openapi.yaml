@@ -1,0 +1,257 @@
+openapi: 3.1.0
+
+info:
+  title: Billing Extractor API
+  version: 1.0.0
+  description: |
+    LLM-powered invoice ingestion API. Accepts scanned invoice images, extracts
+    structured billing data using a vision-capable language model, and automatically
+    flags duplicate invoices and line-item amount mismatches.
+
+servers:
+  - url: http://localhost:5000
+    description: Local development server
+
+tags:
+  - name: Invoices
+    description: Invoice extraction and query operations
+
+paths:
+
+  /api/invoices:
+    get:
+      tags: [Invoices]
+      summary: List all processed invoices
+      description: Returns the full history of every invoice that has been extracted and persisted.
+      operationId: getInvoices
+      responses:
+        "200":
+          description: Array of processed invoices ordered by insertion time.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ProcessedInvoice"
+              example:
+                - id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                  originalFileName: "invoice-page1.png"
+                  storedFileName: "a1b2c3d4e5f6.png"
+                  processedAtUtc: "2026-03-09T08:00:00Z"
+                  invoiceNumber: "INV-2025-8892"
+                  invoiceDate: "2025-12-09"
+                  vendorName: "FreshHarvest Wholesale Distributors"
+                  totalAmount: 12219.33
+                  computedLineItemTotal: 11976.50
+                  lineItems:
+                    - description: "Takeout Containers (Bio-degradable)"
+                      quantity: 10
+                      unitPrice: 65.00
+                      lineTotal: 650.00
+                  duplicateOfInvoiceId: null
+                  validationWarnings: []
+                  rawLlmResponse: "{...}"
+
+  /api/invoices/extract:
+    post:
+      tags: [Invoices]
+      summary: Extract a single invoice
+      description: |
+        Accepts one or more image files that together form a single multi-page invoice.
+        All images are sent to the LLM in page order and merged into one result.
+
+        **Validation applied:**
+        - **Duplicate detection** — if the extracted invoice number matches a previously
+          persisted invoice that has identical line items, a warning is added and
+          `duplicateOfInvoiceId` is set.
+        - **Line-item append** — if the same invoice number is found but the incoming
+          images contain new line items not yet recorded, the items are appended to the
+          existing invoice record instead of flagging a duplicate.
+        - **Amount verification** — the sum of all product line items is compared against
+          the grand total from the payment summary. A warning is added when the difference
+          exceeds $0.01.
+      operationId: extractInvoice
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+                  description: >
+                    One or more PNG or JPG images. Multiple files are treated as
+                    consecutive pages of the same invoice document.
+            encoding:
+              files:
+                contentType: image/png, image/jpeg
+      responses:
+        "200":
+          description: Invoice extracted and persisted successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProcessedInvoice"
+        "400":
+          description: Validation error — missing files, unsupported format, or missing LLM API key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                noFiles:
+                  summary: No files uploaded
+                  value:
+                    error: "Please upload at least one PNG or JPG invoice image."
+                unsupportedFormat:
+                  summary: Unsupported file type
+                  value:
+                    error: "Only PNG and JPG images are supported."
+                missingApiKey:
+                  summary: LLM API key not configured
+                  value:
+                    error: "LLM API key is missing. Set Llm:ApiKey in configuration or the Llm__ApiKey environment variable."
+        "500":
+          description: Unexpected server error during LLM extraction.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+components:
+  schemas:
+
+    ProcessedInvoice:
+      type: object
+      description: A fully extracted and validated invoice record.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier assigned on first extraction.
+          example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+        originalFileName:
+          type: string
+          description: >
+            Original file name(s) as uploaded. Multiple page files are joined
+            with ", ".
+          example: "invoice-page1.png, invoice-page2.png"
+        storedFileName:
+          type: string
+          description: Internal stored file name(s) on the server.
+          example: "a1b2c3d4e5f6.png"
+        processedAtUtc:
+          type: string
+          format: date-time
+          description: UTC timestamp when the invoice was first extracted.
+          example: "2026-03-09T08:00:00Z"
+        invoiceNumber:
+          type: string
+          description: Invoice or receipt number as printed on the document.
+          example: "INV-2025-8892"
+        invoiceDate:
+          type: string
+          description: Invoice date in YYYY-MM-DD format, or empty string if not found.
+          example: "2025-12-09"
+        vendorName:
+          type: string
+          description: Full legal name of the supplier/vendor.
+          example: "FreshHarvest Wholesale Distributors"
+        totalAmount:
+          type: number
+          format: decimal
+          description: >
+            Grand total taken from the payment summary section of the invoice
+            (NET TOTAL DUE). This is the authoritative total used for amount
+            verification.
+          example: 12219.33
+        computedLineItemTotal:
+          type: number
+          format: decimal
+          description: >
+            Sum of all product/service line item totals computed by the server.
+            Compared against `totalAmount` to detect mismatches.
+          example: 11976.50
+        lineItems:
+          type: array
+          description: >
+            Product and service line items only. Payment summary rows (subtotals,
+            taxes, discounts, fees) are excluded.
+          items:
+            $ref: "#/components/schemas/InvoiceLineItem"
+        duplicateOfInvoiceId:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            Set to the `id` of the previously processed invoice when this invoice
+            is detected as a duplicate (same number, identical line items).
+            `null` when not a duplicate.
+          example: null
+        validationWarnings:
+          type: array
+          description: >
+            Human-readable warning messages. May contain duplicate detection
+            messages and/or amount mismatch messages. Empty array means the
+            invoice passed all validations.
+          items:
+            type: string
+          example: []
+        rawLlmResponse:
+          type: string
+          description: Raw JSON string returned by the LLM, stored for audit purposes.
+          example: "{\"invoiceNumber\":\"INV-2025-8892\",...}"
+
+    InvoiceLineItem:
+      type: object
+      description: A single product or service line item from the invoice body.
+      properties:
+        description:
+          type: string
+          description: Product or service description as printed on the invoice.
+          example: "Takeout Containers (Bio-degradable)"
+        quantity:
+          type: number
+          format: decimal
+          description: Quantity ordered.
+          example: 10
+        unitPrice:
+          type: number
+          format: decimal
+          description: Price per unit.
+          example: 65.00
+        lineTotal:
+          type: number
+          format: decimal
+          description: quantity × unitPrice.
+          example: 650.00
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Human-readable error message.
+          example: "Only PNG and JPG images are supported."
+
+    ProblemDetails:
+      type: object
+      description: RFC 7807 problem details returned for unexpected server errors.
+      properties:
+        type:
+          type: string
+          example: "https://tools.ietf.org/html/rfc9110#section-15.6.1"
+        title:
+          type: string
+          example: "An error occurred while processing your request."
+        status:
+          type: integer
+          example: 500
+        detail:
+          type: string
+          example: "Invoice extraction failed: connection timeout."
